@@ -5,6 +5,7 @@ They do not touch the live site.
 """
 
 import asyncio
+import datetime
 
 import pytest
 
@@ -251,3 +252,134 @@ def test_the_venue_read_uses_the_address_table() -> None:
     assert venue.name == name
     assert venue.address == "21 Linlithgow Ave, Melbourne VIC 3000"
     assert venue.latitude is None
+
+
+TIMES_PAGE = """
+<div class="collapse" id="collapse-date-time">
+  <div class="row"><div class="date">Saturday 24 Oct</div>
+    <div class="time">7:30 PM</div></div>
+  <div class="row"><div class="date">Saturdays</div>
+    <div class="time">2:00 PM, 7:30 PM</div></div>
+  <div class="row"><div class="date">Wednesdays</div>
+    <div class="time">2:00 PM*</div></div>
+  <div class="row"><div class="date">Gates</div>
+    <div class="time">6:00 PM</div></div>
+</div>
+"""
+
+GATES_PAGE = """
+<div class="collapse" id="collapse-date-time">
+  <div class="row"><div class="date">Gates</div>
+    <div class="time">6:00 PM</div></div>
+</div>
+"""
+
+EVENT_URL = "https://www.artscentremelbourne.com.au/whats-on/2026/seasons/x"
+
+
+def stub_page(page: str | None) -> tuple[artscentre.ArtsCentreSource, list[str]]:
+    """Return a source whose page read answers `page`, or fails for None."""
+    source = artscentre.ArtsCentreSource()
+    calls: list[str] = []
+
+    async def fake_page(url: str) -> str:
+        calls.append(url)
+        if page is None:
+            raise sources.SourceError("boom")
+        return page
+
+    source._page = fake_page  # type: ignore[method-assign]
+    return source, calls
+
+
+def day_gig(day: str, time: str) -> sources.Gig:
+    """Return the calendar gig of one day and one time."""
+    gig = artscentre.parse_row(
+        row(eventDateValue=f"{day}T00:00:00", eventTimeValue=f"{day}T{time}:00+11:00")
+    )
+    assert gig is not None
+    return gig
+
+
+def test_one_time_text_gives_its_clock() -> None:
+    assert artscentre.clocks_of("7:30 PM") == ["7:30pm"]
+    assert artscentre.clocks_of("2:00 PM, 7:30 PM") == ["2:00pm", "7:30pm"]
+    assert artscentre.clocks_of("2:00 PM*") == ["2:00pm"]
+    assert artscentre.clocks_of(None) == []
+
+
+def test_the_page_parse_keeps_a_day_and_skips_a_door_time() -> None:
+    rows = artscentre.parse_times(TIMES_PAGE)
+    assert rows == [
+        ("Saturday 24 Oct", ["7:30pm"]),
+        ("Saturdays", ["2:00pm", "7:30pm"]),
+        ("Wednesdays", ["2:00pm"]),
+    ]
+
+
+def test_a_day_of_the_season_takes_the_rule_of_its_weekday() -> None:
+    rows = artscentre.parse_times(TIMES_PAGE)
+    # 28 Nov 2026 is a Saturday, so the rule of the page holds two shows.
+    assert artscentre.times_of_day(rows, datetime.date(2026, 11, 28)) == [
+        "2:00pm",
+        "7:30pm",
+    ]
+    assert artscentre.times_of_day(rows, datetime.date(2026, 11, 25)) == ["2:00pm"]
+
+
+def test_a_row_of_the_day_wins_over_the_rule_of_the_weekday() -> None:
+    rows = artscentre.parse_times(TIMES_PAGE)
+    assert artscentre.times_of_day(rows, datetime.date(2026, 10, 24)) == ["7:30pm"]
+
+
+def test_a_day_with_no_row_gives_no_time() -> None:
+    rows = artscentre.parse_times(TIMES_PAGE)
+    assert artscentre.times_of_day(rows, datetime.date(2026, 11, 26)) == []
+    assert artscentre.parse_times(GATES_PAGE) == []
+
+
+def test_expand_gives_two_gigs_for_a_day_of_two_shows() -> None:
+    source, calls = stub_page(TIMES_PAGE)
+
+    async def run() -> list[sources.Gig]:
+        return await source.expand(day_gig("2026-11-28", "19:30"), "2026-11-01", "2026-11-30")
+
+    gigs = asyncio.run(run())
+    assert [gig.time for gig in gigs] == ["2:00pm", "7:30pm"]
+    assert {gig.date for gig in gigs} == {"2026-11-28"}
+    assert len(calls) == 1
+
+
+def test_expand_keeps_the_calendar_time_when_the_page_gives_none() -> None:
+    source, _calls = stub_page(GATES_PAGE)
+
+    async def run() -> list[sources.Gig]:
+        return await source.expand(day_gig("2026-11-04", "18:00"), "2026-11-01", "2026-11-30")
+
+    gigs = asyncio.run(run())
+    assert [gig.time for gig in gigs] == ["6:00pm"]
+
+
+def test_expand_keeps_the_calendar_time_on_a_failed_read() -> None:
+    source, _calls = stub_page(None)
+
+    async def run() -> list[sources.Gig]:
+        return await source.expand(day_gig("2026-11-28", "19:30"), "2026-11-01", "2026-11-30")
+
+    gigs = asyncio.run(run())
+    assert [gig.time for gig in gigs] == ["7:30pm"]
+
+
+def test_two_gigs_of_one_event_share_one_page_read() -> None:
+    source, calls = stub_page(TIMES_PAGE)
+
+    async def run() -> tuple[list[sources.Gig], list[sources.Gig]]:
+        return await asyncio.gather(
+            source.expand(day_gig("2026-11-28", "19:30"), "2026-11-01", "2026-11-30"),
+            source.expand(day_gig("2026-11-25", "14:00"), "2026-11-01", "2026-11-30"),
+        )
+
+    both = asyncio.run(run())
+    assert len(calls) == 1
+    assert [gig.time for gig in both[0]] == ["2:00pm", "7:30pm"]
+    assert [gig.time for gig in both[1]] == ["2:00pm"]

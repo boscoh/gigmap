@@ -39,10 +39,23 @@ sends a page above 1 and reads the window again instead.
 The rows
 
 The endpoint answers one row for each event and each day of its run. A row is
-not a performance: a day with three shows holds one row, and the row holds
-the first time of the day. The same event on the next day is another row. The
-module maps one row to one gig, so a run of four nights is four gigs.
+not a performance: a day with three shows holds one row, and the row holds the
+first time of the day. The same event on the next day is another row. So the
+row gives the day of a show and one time of that day, and the page of the
+event gives the other times.
 
+The show times
+
+The event page is server-rendered HTML and it answers a client with the
+browser fingerprint, so the module reads it. The block
+`#collapse-date-time` holds one row for each show, with the day in `.date`
+and the time in `.time`. The label is a full day (`Saturday 21 Nov`), or a
+weekday (`Wednesdays`) when the page gives the rule of a season, or a word
+that names no day (`Gates`). A weekday label of a season can hold two shows
+(`2:00 PM, 7:30 PM`). The module reads the page once for each event and
+keeps the rows in `TIMES`, so a second range makes no read. `expand` makes
+one gig for each time of the day of the row, and keeps the time of the row
+when the page gives no time for that day.
 A row holds the title, the relative url of the event, the venue name, the
 image, the categories, the label, and the booking url. It holds no price, so
 the ticket of a row has no price.
@@ -67,9 +80,9 @@ no venue address, because a pin of it would be a false pin.
 The ticket
 
 A row holds the booking url of the event and a label such as `New Show!`. A
-row holds no sold-out state and no price; that data sits on the event page
-only, and the page costs one slow read for each event. The module builds the
-ticket from the row and does not read the event page.
+row holds no sold-out state and no price. That data sits on the event page,
+and the module reads the page for the times only, so a ticket keeps the data
+of the row.
 
 The tests
 
@@ -84,9 +97,11 @@ import re
 import time
 from urllib.parse import quote, unquote, urlsplit
 
+from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
+from pydantic import TypeAdapter
 
-from gigmap import sources
+from gigmap import sources, stores
 from gigmap.logger import log_request
 
 SITE_URL = "https://www.artscentremelbourne.com.au"
@@ -135,13 +150,18 @@ VENUE_URL_HINT = (
 VENUE_PATH_PREFIX = "/venue/"
 
 # The site answers a normal client, so one browser fingerprint is enough.
-# The HTML pages sit behind Imperva and answer a challenge, and this module
-# does not read them.
+# The calendar endpoint answers a normal client. The event page is behind
+# Imperva and answers a challenge to a client that is not a browser, so the
+# page read holds the browser fingerprint and asks for HTML.
 IMPERSONATE_TARGET = "chrome"
 HEADERS = {
     "Accept-Language": "en-AU,en;q=0.9",
     "Accept": "application/json",
     "Content-Type": "application/json",
+}
+PAGE_HEADERS = {
+    "Accept-Language": "en-AU,en;q=0.9",
+    "Accept": "text/html",
 }
 
 # A wide window can hold a lot of rows and the site is slow to answer. A
@@ -150,9 +170,23 @@ REQUEST_ATTEMPTS = 2
 RETRY_DELAY_SECONDS = 3.0
 REQUEST_TIMEOUT_SECONDS = 120.0
 
+# The event page holds the times of each show, and the calendar row holds one
+# time only. One read for each event name, under the pool of this module.
+DETAIL_CONCURRENCY = 3
+DETAIL_POOL = asyncio.Semaphore(DETAIL_CONCURRENCY)
+
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 STAMP_RE = re.compile(r"(?P<day>\d{4}-\d{2}-\d{2})T(?P<hour>\d{2}):(?P<minute>\d{2})")
 
+# The time block of an event page holds one row for each show, with the label
+# in `.date` and the time in `.time`. The label is a full day, for example
+# `Saturday 21 Nov`, or a weekday, for example `Wednesdays`, or a word that is
+# not a day, for example `Gates` for a door time. A day of the season writes
+# `2:00 PM, 7:30 PM`, so one row can hold two shows.
+DAY_LABEL_RE = re.compile(r"(?P<day>\d{1,2})\s+(?P<month>[A-Za-z]{3})")
+WEEKDAY_LABEL_RE = re.compile(r"\b(?P<name>mon|tue|wed|thu|fri|sat|sun)[a-z]*", re.I)
+CLOCK_RE = re.compile(r"(?P<hour>\d{1,2})[:.](?P<minute>\d{2})\s*(?P<meridiem>[ap]m)", re.I)
+TIMES_SELECTOR = "#collapse-date-time .row"
 LOGGER = logging.getLogger(__name__)
 
 
@@ -192,6 +226,98 @@ def time_text(value: object) -> str | None:
     meridiem = "am" if hour < 12 else "pm"
     return f"{hour % 12 or 12}:{minute}{meridiem}"
 
+
+def clocks_of(value: object) -> list[str]:
+    """Return the display times of one time text, in order.
+
+    The text holds one time, for example `7:30 PM`, or two, for example
+    `2:00 PM, 7:30 PM`. A mark such as `2:00 PM*` keeps its time.
+    """
+    if not isinstance(value, str):
+        return []
+    found: dict[int, str] = {}
+    for match in CLOCK_RE.finditer(value):
+        hour = int(match.group("hour")) % 12
+        if match.group("meridiem").lower() == "pm":
+            hour += 12
+        minute = match.group("minute")
+        found[hour * 60 + int(minute)] = (
+            f"{hour % 12 or 12}:{minute}{match.group('meridiem').lower()}"
+        )
+    return [found[at] for at in sorted(found)]
+
+
+def parse_times(page: str) -> list[tuple[str, list[str]]]:
+    """Return the time rows of one event page, as a label and its times.
+
+    The block `#collapse-date-time` holds one row for each show, and a label
+    names the day of the show. A label that names no day, for example
+    `Gates`, holds a door time and not a show time, so the row goes.
+    """
+    soup = BeautifulSoup(page, "lxml")
+    rows: list[tuple[str, list[str]]] = []
+    for row in soup.select(TIMES_SELECTOR):
+        label = row.select_one(".date")
+        clock = row.select_one(".time")
+        if label is None or clock is None:
+            continue
+        label_text = label.get_text(" ", strip=True)
+        if day_key(label_text) is None and weekday_key(label_text) is None:
+            continue
+        times = clocks_of(clock.get_text(" ", strip=True))
+        if times:
+            rows.append((label_text, times))
+    return rows
+
+
+def day_key(label: str) -> tuple[int, int] | None:
+    """Return the month and the day of one label, or None for no day.
+
+    The label has no year, so a run of the page holds one year only and the
+    month with the day names the day.
+    """
+    match = DAY_LABEL_RE.search(label)
+    if match is None:
+        return None
+    try:
+        month = datetime.datetime.strptime(match.group("month").title(), "%b").month
+    except ValueError:
+        return None
+    return month, int(match.group("day"))
+
+
+def weekday_key(label: str) -> int | None:
+    """Return the weekday of one label, or None for no weekday.
+
+    A label of a season names the weekday, for example `Wednesdays`."""
+    match = WEEKDAY_LABEL_RE.search(label)
+    if match is None:
+        return None
+    return ("mon", "tue", "wed", "thu", "fri", "sat", "sun").index(
+        match.group("name").lower()[:3]
+    )
+
+
+def times_of_day(rows: list[tuple[str, list[str]]], day: datetime.date) -> list[str]:
+    """Return the show times of one day, and an empty list for no row.
+
+    A row of the day wins over a row of the weekday, because the day is the
+    more exact statement. A row of a day also names its weekday, so only a
+    label with no day is a rule of a season.
+
+    ponytail: an exception date that the page does not name takes the rule
+    of its weekday. Add the exception rows only if a page shows one.
+    """
+    weekday: list[str] = []
+    for label, times in rows:
+        day_of_label = day_key(label)
+        if day_of_label is not None:
+            if day_of_label == (day.month, day.day):
+                return times
+            continue
+        if not weekday and weekday_key(label) == day.weekday():
+            weekday = times
+    return weekday
 
 def absolute_url(value: object) -> str | None:
     """Return the full url of one row path."""
@@ -356,6 +482,10 @@ def window_ends(start_date: str, end_date: str) -> list[tuple[str, str]]:
     return windows
 
 
+# The time rows of each event page, keyed by url. The calendar row holds one
+# time for the day, so the page is the only source of a second show.
+TIMES = stores.event_cache("artscentre", TypeAdapter(list[tuple[str, list[str]]]))
+
 class ArtsCentreSource:
     """Read the data from artscentremelbourne.com.au through one pool.
 
@@ -364,6 +494,9 @@ class ArtsCentreSource:
 
     def __init__(self) -> None:
         self._session: curl_requests.AsyncSession | None = None
+        # One event holds many days, so many gigs ask for the same page. The
+        # task of one page is shared, and the page costs one read.
+        self._pages: dict[str, asyncio.Task[list[tuple[str, list[str]]] | None]] = {}
 
     async def __aenter__(self) -> "ArtsCentreSource":
         self._session = curl_requests.AsyncSession(
@@ -376,6 +509,7 @@ class ArtsCentreSource:
     async def __aexit__(self, *_args: object) -> None:
         session = self._session
         self._session = None
+        self._pages.clear()
         if session is not None:
             await session.close()
 
@@ -451,6 +585,73 @@ class ArtsCentreSource:
             f"artscentremelbourne.com.au answered status {status}"
         )
 
+    async def _page(self, url: str) -> str:
+        """Return the HTML of one event page, or raise a SourceError.
+
+        The read makes one attempt only: a failed page keeps the time of the
+        calendar row, and a retry costs more than that time is worth.
+        """
+        session = self._session
+        if session is None:
+            raise RuntimeError("use ArtsCentreSource as an async context manager")
+        started = time.perf_counter()
+        try:
+            response = await session.get(url, headers=PAGE_HEADERS)
+        except curl_requests.RequestsError as error:
+            log_request(
+                LOGGER.warning,
+                "GET",
+                url,
+                seconds=f"{time.perf_counter() - started:.3f}",
+                error=error,
+            )
+            raise sources.SourceError(
+                f"cannot reach artscentremelbourne.com.au: {error}"
+            ) from error
+        status = response.status_code
+        log_request(
+            LOGGER.info if status == 200 else LOGGER.warning,
+            "GET",
+            url,
+            status=status,
+            seconds=f"{time.perf_counter() - started:.3f}",
+        )
+        if status != 200:
+            raise sources.SourceError(
+                f"artscentremelbourne.com.au answered status {status}"
+            )
+        return response.text
+
+    async def _times(self, url: str) -> list[tuple[str, list[str]]] | None:
+        """Return the time rows of one event page, or None for a failed read.
+
+        The cache keeps the rows for `EVENTS_CACHE_SECONDS`, so a second range
+        makes no read. Many gigs of one event share one task.
+        """
+        key = sources.url_key(url)
+        rows = TIMES.load(key)
+        if rows is not None:
+            return rows
+        task = self._pages.get(url)
+        if task is None:
+            task = asyncio.create_task(self._read_times(url, key))
+            self._pages[url] = task
+        return await task
+
+    async def _read_times(
+        self, url: str, key: str
+    ) -> list[tuple[str, list[str]]] | None:
+        """Read one event page and keep its time rows. None for a failure."""
+        try:
+            async with DETAIL_POOL:
+                page = await self._page(url)
+        except sources.SourceError as error:
+            LOGGER.warning("keep the calendar time of %s: %s", url, error)
+            return None
+        rows = parse_times(page)
+        TIMES.save(key, rows)
+        return rows
+
     async def candidates(self, start_date: str, end_date: str) -> list[sources.Gig]:
         """Return the candidates of a date range."""
         gigs = []
@@ -461,8 +662,22 @@ class ArtsCentreSource:
     async def expand(
         self, gig: sources.Gig, start_date: str, end_date: str
     ) -> list[sources.Gig]:
-        """Give the gig back. The list row holds its time."""
-        return [gig]
+        """Return one gig for each show time of the day of the gig.
+
+        The calendar row holds one time for the day, and the event page holds
+        each show of the day. A day of two shows gives two gigs. A page that
+        gives no time for the day keeps the time of the row.
+        """
+        url = gig.detail_url or ""
+        if not url or not gig.date:
+            return [gig]
+        rows = await self._times(url)
+        if not rows:
+            return [gig]
+        times = times_of_day(rows, datetime.date.fromisoformat(gig.date))
+        if not times:
+            return [gig]
+        return [gig.model_copy(update={"time": clock}) for clock in times]
 
     async def venue(self, venue_url: str) -> sources.Venue:
         """Return the address data of one venue."""

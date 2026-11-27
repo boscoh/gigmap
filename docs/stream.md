@@ -39,15 +39,18 @@ A source splits a list read into two steps.
 
 - Each origin has one pool at module scope. Every request of the app shares
   it (D8). artshub uses `PAGE_CONCURRENCY` (5). whatson uses
-  `DETAIL_CONCURRENCY` (3). beat uses `DETAIL_CONCURRENCY` (5). fringe uses
-  `REQUEST_CONCURRENCY` (8). The server venue pool is 5, and the server holds
-  no detail pool.
+  `DETAIL_CONCURRENCY` (3). beat uses `DETAIL_CONCURRENCY` (5). artscentre
+  uses `DETAIL_CONCURRENCY` (3). fringe uses `REQUEST_CONCURRENCY` (8). The
+  server venue pool is 5, and the server holds no detail pool.
 - On a `SourceError`, `expand` logs it. artshub and beat keep the gig, and
   beat leaves its time empty. whatson gives `[]`.
 - Every source holds `candidates`, `expand` and `venue`, as `sources.GigSource`
-  states. artshub, beat and whatson read the event in `expand`. Beat gives
-  `[gig]` always, with the time of the detail page. artscentre and fringe
-  give `[gig]` at once, because their list row holds the time.
+  states. artshub, beat, whatson and artscentre read the event in `expand`.
+  Beat gives `[gig]` always, with the time of the detail page. whatson gives
+  one gig for each show of a day. artscentre gives one gig for each show
+  time of the day that the page holds, and one gig with the time of the row
+  when the page gives no time for that day. fringe gives `[gig]` at once,
+  because its list row holds the time.
 
 ## The caches
 
@@ -59,8 +62,9 @@ A source splits a list read into two steps.
 | `data/events/` | the range-free parse of one event page, by url | `EVENTS_CACHE_SECONDS` (7 days). `EVENTS_VERSION` names the parse. Bump it with a change  |
 
 - `data/events/` serves the detail read of `expand` in beat (the time), artshub
-  (the `Schedule`) and whatson (the `WhatsonEvent`, shared with whatsonart). A
-  second range with the same events makes no detail read.
+  (the `Schedule`), whatson (the `WhatsonEvent`, shared with whatsonart) and
+  artscentre (the show times of each day). A second range with the same
+  events makes no detail read.
 - Warm: `CachedSource` loads the day file and skips `expand`.
 - Cold: the member streams `candidates` and `expand`. Then it saves the gigs
   in candidate order.
@@ -168,7 +172,7 @@ nothing to refresh.
 | every candidate read fails     | 502 with the first `SourceError`                                                   |
 | one candidate read fails       | a log line. The member sends no line                                               |
 | a member fails after its total | a log line, `{"total": -r}`, the member stops                                      |
-| `expand` gives a `SourceError` | artshub and beat keep the gig. beat leaves the time empty. whatson drops the event |
+| `expand` gives a `SourceError` | artshub, beat and artscentre keep the gig. beat leaves the time empty, and artscentre keeps the time of the row. whatson drops the event |
 | `expand` raises another error  | a log line, `{"total": -1}`, no day file save                                      |
 | an `expand` read fails         | `gig.time` is null                                                                 |
 | a venue read fails             | `venue` is null, and `error` holds the text                                        |
