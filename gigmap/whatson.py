@@ -39,10 +39,11 @@ page to find the real sessions.
 The session table
 
 `table#date-times-table` holds the sessions, one row for each session day. A
-row can hold two `li` entries, for example a matinee and an evening show, and
-the module keeps the first. Each `li` holds a `span[aria-hidden=true]` and a
-`span.sr-only`; the `sr-only` text is the clean time, so the module reads the
-start and the end from it, for example `7:30pm - 9:45pm`.
+row can hold two `li` entries, for example a matinee and an evening show, so
+the module makes one gig for each `li`. Each `li` holds a
+`span[aria-hidden=true]` and a `span.sr-only`; the `sr-only` text is the clean
+time, so the module reads the start and the end from it, for example
+`7:30pm - 9:45pm`.
 
 The year problem
 
@@ -356,24 +357,25 @@ def time_pair(value: object) -> tuple[str | None, str | None]:
 def parse_sessions(soup) -> list[tuple[str, str | None, str | None]]:
     """Return the session days of one event page, as raw triples.
 
-    Each result is the day text, the start and the end of the first session of
-    that day, in `HH:MM` form. The day text has no year, so the range is
-    applied later by `fit_event`. A day with two sessions keeps the first.
+    Each result is the day text, the start and the end of one session, in
+    `HH:MM` form. The day text has no year, so the range is applied later by
+    `fit_event`. A day holds one `li` for each show, for example a matinee and
+    an evening show, so a day of two shows gives two results. A day with no
+    time gives one result with no start.
     """
     sessions: list[tuple[str, str | None, str | None]] = []
     for row in soup.select("table#date-times-table tr"):
         header = row.find("th")
         if header is None:
             continue
-        # The first li of the day holds the first session.
-        start: str | None = None
-        end: str | None = None
+        day = header.get_text(" ", strip=True)
+        found: list[tuple[str, str | None, str | None]] = []
         for li in row.select("td li"):
             sr = li.select_one("span.sr-only")
             start, end = time_pair(sr.get_text(strip=True) if sr else None)
             if start is not None:
-                break
-        sessions.append((header.get_text(" ", strip=True), start, end))
+                found.append((day, start, end))
+        sessions.extend(found or [(day, None, None)])
     return sessions
 
 

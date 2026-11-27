@@ -175,17 +175,20 @@ def test_a_ticketed_event_holds_one_gig_per_session_day() -> None:
     assert [day for day, _, _ in sessions][:2] == ["Sat 7 Nov", "Sun 8 Nov"]
 
 
-def test_a_day_with_two_shows_keeps_the_first_session() -> None:
+def test_a_day_with_two_shows_gives_two_sessions() -> None:
     page = BeautifulSoup(TICKETED_EVENT, "lxml")
-    sessions = {day: (start, end) for day, start, end in whatson.parse_sessions(page)}
-    assert sessions["Sun 8 Nov"] == ("13:00", "14:30")
+    sessions = [(day, start) for day, start, _ in whatson.parse_sessions(page)]
+    assert [entry for entry in sessions if entry[0] == "Sun 8 Nov"] == [
+        ("Sun 8 Nov", "13:00"),
+        ("Sun 8 Nov", "19:30"),
+    ]
 
 
 def test_the_ticketed_event_holds_the_ticket_and_the_venue() -> None:
     gigs = whatson.parse_event(
         TICKETED_EVENT, card("The Vaudeville Revue"), "2026-11-07", "2026-11-08"
     )
-    assert [gig.date for gig in gigs] == ["2026-11-07", "2026-11-08"]
+    assert [gig.date for gig in gigs] == ["2026-11-07", "2026-11-08", "2026-11-08"]
     gig = gigs[0]
     assert gig.venue == "The Butterfly Club"
     ticket = gig.ticket
@@ -314,7 +317,12 @@ def test_expand_gives_one_gig_per_session() -> None:
             "2027-01-02",
         )
     )
-    assert [gig.date for gig in gigs] == ["2026-11-07", "2026-11-08", "2027-01-02"]
+    assert [gig.date for gig in gigs] == [
+        "2026-11-07",
+        "2026-11-08",
+        "2026-11-08",
+        "2027-01-02",
+    ]
 
 
 def test_a_failed_event_page_drops_that_event_only() -> None:
@@ -330,7 +338,7 @@ def test_a_failed_event_page_drops_that_event_only() -> None:
 
     failed, ok = asyncio.run(run())
     assert failed == []
-    assert len(ok) == 2
+    assert len(ok) == 3
 
 
 def expand_ranges(
@@ -371,7 +379,7 @@ def test_fit_event_matches_parse_event() -> None:
     fitted = whatson.fit_event(event, the_card, "2026-11-07", "2026-11-08")
     parsed = whatson.parse_event(TICKETED_EVENT, the_card, "2026-11-07", "2026-11-08")
     assert fitted == parsed
-    assert len(fitted) == 2
+    assert len(fitted) == 3
 
 
 def test_overlapping_ranges_share_one_whatson_read() -> None:
@@ -384,8 +392,8 @@ def test_overlapping_ranges_share_one_whatson_read() -> None:
         calls,
     )
     assert len(calls) == 1
-    assert [g.date for g in both] == ["2026-11-07", "2026-11-08"]
-    assert [g.date for g in second] == ["2026-11-08"]
+    assert [g.date for g in both] == ["2026-11-07", "2026-11-08", "2026-11-08"]
+    assert [g.date for g in second] == ["2026-11-08", "2026-11-08"]
     assert both[0].ticket is not None and both[0].ticket == second[0].ticket
 
 
