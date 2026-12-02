@@ -148,6 +148,13 @@
           overflow: auto;
       }
 
+      /* Blank room below the last row, so the last row can reach the top
+         line of the box. It is a little taller than the box, which costs a
+         few pixels of overscroll. */
+      .scroll-room {
+          height: 100vh;
+      }
+
       .gig-frame {
           display: contents;
       }
@@ -429,6 +436,10 @@
 
           .gig-scroll {
               max-height: 60vh;
+          }
+
+          .scroll-room {
+              height: 60vh;
           }
 
           .map-wrap {
@@ -1298,21 +1309,6 @@
                     scrollEdges.value = {above, below};
                 }
             },
-            // The room below the table is one box height when the rows overfill
-            // the box, so the last row can always reach the top line.
-            fitRoom() {
-                const box = this.box();
-                const room = box ? box.querySelector(".scroll-room") : null;
-                if (!room) {
-                    return;
-                }
-                const table = box.querySelector(".gig-table");
-                const overflows = table && table.offsetHeight > box.clientHeight;
-                const height = `${overflows ? box.clientHeight : 0}px`;
-                if (room.style.height !== height) {
-                    room.style.height = height;
-                }
-            },
             // The sticky header covers the top of the list box, so a top
             // alignment measures from the bottom edge of the header.
             rowTop(row, box) {
@@ -1352,9 +1348,7 @@
                     }
                     return;
                 }
-                this.fitRoom();
                 this.showBox(box);
-                // Read again: the room changed the scroll limit.
                 const delta = this.rowTop(row, box);
                 if (Math.abs(delta) > 1) {
                     moveScroll(box, box.scrollTop + delta);
@@ -1383,11 +1377,7 @@
             },
         };
 
-        const syncScroll = () => {
-            list.fitRoom();
-            list.edges();
-        };
-        watch(isNarrow, syncScroll);
+        const syncScroll = () => list.edges();
 
         function scrollToVenue(venueUrl) {
             const row = list.rowOfVenue(venueUrl);
