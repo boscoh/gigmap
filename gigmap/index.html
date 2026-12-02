@@ -1099,7 +1099,6 @@
             venueInfo.clear();
             venueErrors.clear();
             gigs.value = [];
-            list.setRoom(0);
             loadEvents();
         }
 
@@ -1299,14 +1298,20 @@
                     scrollEdges.value = {above, below};
                 }
             },
-            // Only the narrow layout needs room below the last row, because it
-            // puts a row at the first line of a box that the page shows.
-            setRoom(pixels) {
-                const room = document.querySelector(".scroll-room");
-                if (room) {
-                    room.style.height = isNarrow.value ? `${Math.max(0, pixels)}px` : "0px";
+            // The room below the table is one box height when the rows overfill
+            // the box, so the last row can always reach the top line.
+            fitRoom() {
+                const box = this.box();
+                const room = box ? box.querySelector(".scroll-room") : null;
+                if (!room) {
+                    return;
                 }
-                this.edges();
+                const table = box.querySelector(".gig-table");
+                const overflows = table && table.offsetHeight > box.clientHeight;
+                const height = `${overflows ? box.clientHeight : 0}px`;
+                if (room.style.height !== height) {
+                    room.style.height = height;
+                }
             },
             // The sticky header covers the top of the list box, so a top
             // alignment measures from the bottom edge of the header.
@@ -1314,19 +1319,6 @@
                 const head = box.querySelector("thead");
                 const headHeight = head ? head.getBoundingClientRect().height : 0;
                 return row.getBoundingClientRect().top - box.getBoundingClientRect().top - headHeight;
-            },
-            // The room below the table lets the last row reach the top.
-            // Measure the table alone first, so the room is exact.
-            openRoom(row, box) {
-                this.setRoom(0);
-                if (box.scrollHeight <= box.clientHeight) {
-                    return;
-                }
-                const short =
-                    this.rowTop(row, box) +
-                    box.scrollTop -
-                    (box.scrollHeight - box.clientHeight);
-                this.setRoom(short);
             },
             // The narrow layout scrolls the page as well as the list box. Move
             // the page only when the venue bar above the box is above the
@@ -1360,7 +1352,7 @@
                     }
                     return;
                 }
-                this.openRoom(row, box);
+                this.fitRoom();
                 this.showBox(box);
                 // Read again: the room changed the scroll limit.
                 const delta = this.rowTop(row, box);
@@ -1391,8 +1383,11 @@
             },
         };
 
-        const syncScroll = () => list.edges();
-        watch(isNarrow, () => list.setRoom(0));
+        const syncScroll = () => {
+            list.fitRoom();
+            list.edges();
+        };
+        watch(isNarrow, syncScroll);
 
         function scrollToVenue(venueUrl) {
             const row = list.rowOfVenue(venueUrl);
@@ -1642,7 +1637,7 @@
         async function selectGig(gig, event) {
             selectedGig.value = gig;
             activeVenueUrl.value = gig.venue_url || "";
-            const row = isNarrow.value && event ? event.currentTarget : null;
+            const row = event ? event.currentTarget : null;
             // The tap fires touchstart before click. Clear the mark, so a
             // later touch can cancel the move below.
             touched = false;
